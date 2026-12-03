@@ -1,0 +1,737 @@
+<script>
+(function () {
+  'use strict';
+
+  // -------------------------------------------------------------------------
+  // Constants
+  // -------------------------------------------------------------------------
+  var TYPES = [
+    { key: 'Expense', label: 'Expense' },
+    { key: 'Income', label: 'Income' },
+    { key: 'Investment', label: 'Invest' },
+    { key: 'EMI', label: 'EMI' }
+  ];
+  var TYPE_BUCKET = { Income: 'Income', Investment: 'Investments', EMI: 'Loans' };
+  var EXPENSE_BUCKETS = ['Home & Family', 'Personal'];
+  /** Outflow series, in fixed categorical order (colour follows the entity). */
+  var SERIES = [
+    { key: 'home', label: 'Home & Family', color: '--s-home' },
+    { key: 'personal', label: 'Personal', color: '--s-personal' },
+    { key: 'emi', label: 'EMIs', color: '--s-emi' },
+    { key: 'invest', label: 'Investments', color: '--s-invest' }
+  ];
+  var BUCKET_COLOR = {
+    'Home & Family': 'var(--s-home)', 'Personal': 'var(--s-personal)',
+    'Loans': 'var(--s-emi)', 'Investments': 'var(--s-invest)', 'Income': 'var(--ink-2)'
+  };
+  var TITLES = { add: 'Add', dashboard: 'Dashboard', history: 'History', more: 'More' };
+
+  // -------------------------------------------------------------------------
+  // State
+  // -------------------------------------------------------------------------
+  var S = {
+    data: null,
+    tab: 'add',
+    form: null,
+    returnTab: null,
+    month: null,
+    showTable: false,
+    hist: { month: '', type: '', bucket: '', q: '' },
+    moreTab: 'recurring',
+    rec: null,
+    catDraft: null,
+    catDirty: false,
+    busy: false
+  };
+  var chart = null;
+  var app = document.getElementById('app');
+
+  // -------------------------------------------------------------------------
+  // Helpers
+  // -------------------------------------------------------------------------
+  function api(fn) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      var runner = google.script.run.withSuccessHandler(resolve).withFailureHandler(reject);
+      runner[fn].apply(runner, args);
+    });
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  /** Notes are stored with a leading ' when they start with = + - @ (formula guard). */
+  function shown(s) { return String(s == null ? '' : s).replace(/^'(?=[=+\-@])/, ''); }
+
+  var inr0 = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 });
+  var inr2 = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  function fmt(n) {
+    n = Number(n) || 0;
+    return Math.round(n) === Math.round(n * 100) / 100 ? inr0.format(n) : inr2.format(n);
+  }
+  function fmtShort(n) {
+    var a = Math.abs(n);
+    if (a >= 1e7) return '₹' + +(n / 1e7).toFixed(1) + 'Cr';
+    if (a >= 1e5) return '₹' + +(n / 1e5).toFixed(1) + 'L';
+    if (a >= 1e3) return '₹' + +(n / 1e3).toFixed(0) + 'k';
+    return '₹' + n;
+  }
+  function cssVar(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
+
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  function monthLabel(ym) { return MONTHS[Number(ym.slice(5, 7)) - 1] + ' ' + ym.slice(0, 4); }
+  function shiftMonth(ym, n) {
+    var t = Number(ym.slice(0, 4)) * 12 + Number(ym.slice(5, 7)) - 1 + n;
+    var m = t % 12 + 1;
+    return Math.floor(t / 12) + '-' + (m < 10 ? '0' : '') + m;
+  }
+  function dayLabel(ymd) {
+    var today = S.data.today;
+    if (ymd === today) return 'Today';
+    var d = new Date(ymd + 'T00:00:00');
+    var y = new Date(today + 'T00:00:00');
+    y.setDate(y.getDate() - 1);
+    if (d.toDateString() === y.toDateString()) return 'Yesterday';
+    return d.toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', year: ymd.slice(0, 4) === today.slice(0, 4) ? undefined : 'numeric' });
+  }
+
+  function shortDate(ymd) {
+    if (!ymd) return '';
+    var d = new Date(ymd + 'T00:00:00');
+    return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: ymd.slice(0, 4) === S.data.today.slice(0, 4) ? undefined : 'numeric' });
+  }
+
+  function bucketFor(type, bucket) { return type === 'Expense' ? bucket : TYPE_BUCKET[type]; }
+  function categoriesFor(type, bucket) {
+    var b = bucketFor(type, bucket);
+    return S.data.categories.filter(function (c) { return c.type === type && c.bucket === b; });
+  }
+  function typeLabel(type) {
+    for (var i = 0; i < TYPES.length; i++) if (TYPES[i].key === type) return TYPES[i].label;
+    return type;
+  }
+
+  function newForm(keep) {
+    keep = keep || {};
+    var type = keep.type || 'Expense';
+    var bucket = keep.bucket || 'Home & Family';
+    return { id: null, type: type, bucket: bucket, amount: '', category: keep.category || '', date: S.data.today, note: '' };
+  }
+
+  function toast(msg, isError) {
+    var el = document.getElementById('toast');
+    el.textContent = msg;
+    el.className = 'toast' + (isError ? ' error' : '');
+    el.hidden = false;
+    clearTimeout(toast._t);
+    toast._t = setTimeout(function () { el.hidden = true; }, isError ? 5000 : 2200);
+  }
+
+  function setBusy(b) {
+    S.busy = b;
+    app.classList.toggle('busy', b);
+  }
+
+  function call(fn, args, okMsg) {
+    setBusy(true);
+    return api.apply(null, [fn].concat(args)).then(function (data) {
+      S.data = data;
+      setBusy(false);
+      if (okMsg) toast(okMsg);
+      return data;
+    }, function (err) {
+      setBusy(false);
+      toast((err && err.message) || String(err), true);
+      throw err;
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Summaries
+  // -------------------------------------------------------------------------
+  function summarize(ym) {
+    var s = { income: 0, home: 0, personal: 0, emi: 0, invest: 0, byCat: {} };
+    S.data.transactions.forEach(function (t) {
+      if (t.date.slice(0, 7) !== ym) return;
+      var a = Number(t.amount) || 0;
+      if (t.type === 'Income') s.income += a;
+      else if (t.type === 'EMI') s.emi += a;
+      else if (t.type === 'Investment') s.invest += a;
+      else if (t.type === 'Expense') {
+        if (t.bucket === 'Personal') s.personal += a; else s.home += a;
+        var k = t.bucket + '|' + t.category;
+        s.byCat[k] = (s.byCat[k] || 0) + a;
+      }
+    });
+    s.spent = s.home + s.personal;
+    s.out = s.spent + s.emi + s.invest;
+    s.left = s.income - s.out;
+    s.savedRate = s.income > 0 ? (s.income - s.spent - s.emi) / s.income : null;
+    return s;
+  }
+
+  // -------------------------------------------------------------------------
+  // Rendering
+  // -------------------------------------------------------------------------
+  function render() {
+    var active = document.activeElement;
+    var focusId = active && active.id;
+    var caret = focusId && active.selectionStart;
+
+    document.getElementById('screen-title').textContent = S.form && S.form.id && S.tab === 'add' ? 'Edit entry' : TITLES[S.tab];
+    Array.prototype.forEach.call(document.querySelectorAll('.tabbar button'), function (b) {
+      b.classList.toggle('active', b.getAttribute('data-tab') === S.tab);
+    });
+    if (chart) { chart.destroy(); chart = null; }
+
+    var html = { add: renderAdd, dashboard: renderDashboard, history: renderHistory, more: renderMore }[S.tab]();
+    app.innerHTML = html;
+    if (S.tab === 'dashboard') drawTrend();
+
+    if (focusId) {
+      var el = document.getElementById(focusId);
+      if (el) {
+        el.focus();
+        try { if (caret != null) el.setSelectionRange(caret, caret); } catch (e) { /* not a text input */ }
+      }
+    }
+  }
+
+  function seg(action, items, current) {
+    return '<div class="seg" role="group">' + items.map(function (it) {
+      var k = typeof it === 'string' ? it : it.key;
+      var l = typeof it === 'string' ? it : it.label;
+      return '<button type="button" data-action="' + action + '" data-value="' + esc(k) + '"' +
+        (k === current ? ' class="active" aria-pressed="true"' : ' aria-pressed="false"') + '>' + esc(l) + '</button>';
+    }).join('') + '</div>';
+  }
+
+  function txItem(t) {
+    var isIn = t.type === 'Income';
+    var sub = [shown(t.note), t.type === 'Expense' ? t.bucket : typeLabel(t.type)].filter(Boolean).join(' · ');
+    return '<li class="tap" data-action="edit-tx" data-id="' + esc(t.id) + '">' +
+      '<span class="dot" style="background:' + (BUCKET_COLOR[t.bucket] || 'var(--ink-2)') + '"></span>' +
+      '<div class="grow"><div class="title">' + esc(t.category) + (t.recurringId ? ' <span class="pill">auto</span>' : '') + '</div>' +
+      '<div class="sub">' + esc(sub) + '</div></div>' +
+      '<div class="amt' + (isIn ? ' in' : '') + '">' + (isIn ? '+' : '') + fmt(t.amount) + '</div></li>';
+  }
+
+  // ---- Add / edit ---------------------------------------------------------
+  function renderAdd() {
+    var f = S.form;
+    var cats = categoriesFor(f.type, f.bucket);
+    var h = '<div class="card">';
+    h += seg('set-type', TYPES, f.type);
+    if (f.type === 'Expense') h += seg('set-bucket', EXPENSE_BUCKETS, f.bucket);
+    h += '<label class="amount-wrap"><span>₹</span><input id="f-amount" data-bind="form.amount" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0" value="' + esc(f.amount) + '" aria-label="Amount"></label>';
+    h += '<div class="chips" role="group" aria-label="Category">' + cats.map(function (c) {
+      return '<button type="button" class="chip' + (c.category === f.category ? ' active' : '') + '" data-action="set-cat" data-value="' + esc(c.category) + '">' + esc(c.category) + '</button>';
+    }).join('') + '</div>';
+    if (f.category && !cats.some(function (c) { return c.category === f.category; })) {
+      h += '<p class="small muted">Category “' + esc(f.category) + '” no longer exists — pick another.</p>';
+    }
+    h += '<div class="row" style="margin-top:14px">' +
+      '<label class="field"><span>Date</span><input id="f-date" type="date" data-bind="form.date" value="' + esc(f.date) + '"></label>' +
+      '<label class="field"><span>Note</span><input id="f-note" type="text" maxlength="200" data-bind="form.note" placeholder="optional" value="' + esc(shown(f.note)) + '"></label></div>';
+    if (f.id) {
+      h += '<div class="actions"><button class="btn ghost" data-action="cancel-edit">Cancel</button><button class="btn" data-action="save-tx">Save</button></div>' +
+        '<div class="actions"><button class="btn danger" data-action="delete-tx">Delete entry</button></div>';
+    } else {
+      h += '<button class="btn block" data-action="save-tx">Add ' + esc(typeLabel(f.type).toLowerCase()) + '</button>';
+    }
+    h += '</div>';
+
+    if (!f.id) {
+      var recent = S.data.transactions.slice().sort(function (a, b) {
+        return String(b.createdAt).localeCompare(String(a.createdAt));
+      }).slice(0, 6);
+      h += '<div class="card"><h2>Recently added</h2>' +
+        (recent.length ? '<ul class="list">' + recent.map(txItem).join('') + '</ul>' : '<div class="empty">Nothing yet — add your first entry above.</div>') +
+        '</div>';
+    }
+    return h;
+  }
+
+  // ---- Dashboard ----------------------------------------------------------
+  function renderDashboard() {
+    var ym = S.month;
+    var s = summarize(ym);
+    var h = '<div class="month-nav"><button data-action="month" data-value="-1" aria-label="Previous month">‹</button>' +
+      '<strong>' + monthLabel(ym) + '</strong>' +
+      '<button data-action="month" data-value="1" aria-label="Next month">›</button></div>';
+
+    h += '<div class="hero">' +
+      '<div><div class="label">Income</div><div class="value">' + fmt(s.income) + '</div></div>' +
+      '<div><div class="label">Spent</div><div class="value">' + fmt(s.spent) + '</div></div>' +
+      '<div><div class="label">Left over</div><div class="value">' + (s.left < 0 ? '−' : '') + fmt(Math.abs(s.left)) + '</div></div></div>';
+
+    // Where the money went
+    var parts = SERIES.map(function (x) { return { label: x.label, color: 'var(' + x.color + ')', value: s[x.key] }; });
+    if (s.left > 0) parts.push({ label: 'Left over', color: 'var(--s-left)', value: s.left });
+    var base = parts.reduce(function (a, p) { return a + p.value; }, 0);
+    h += '<div class="card"><h2>Where the money went' +
+      (s.savedRate != null ? '<small>Saved &amp; invested: <b>' + Math.round(s.savedRate * 100) + '%</b> of income</small>' : '') + '</h2>';
+    if (base > 0) {
+      h += '<div class="splitbar" role="img" aria-label="Share of money by bucket">' + parts.filter(function (p) { return p.value > 0; }).map(function (p) {
+        return '<div style="flex:' + p.value + ';background:' + p.color + '" title="' + esc(p.label + ': ' + fmt(p.value)) + '"></div>';
+      }).join('') + '</div>';
+    }
+    h += '<table class="flow">' +
+      flowRow('Income', s.income, 'var(--ink-2)', '') +
+      SERIES.map(function (x) { return flowRow(x.label, s[x.key], 'var(' + x.color + ')', '−', base); }).join('') +
+      '<tr class="total"><td>Left over</td><td>' + (s.left < 0 ? '−' : '') + fmt(Math.abs(s.left)) + '</td></tr></table>';
+    if (s.income === 0 && s.out > 0) h += '<p class="small muted">No income logged for this month — add your salary to see your savings rate.</p>';
+    if (s.left < 0) h += '<p class="small" style="color:var(--danger)">✕ You spent ' + fmt(-s.left) + ' more than you earned this month.</p>';
+    h += '</div>';
+
+    h += renderBudgets(s);
+
+    h += '<div class="card"><h2>Last 6 months<button class="linklike" data-action="toggle-table">' + (S.showTable ? 'Show chart' : 'Show as table') + '</button></h2>';
+    h += S.showTable || typeof Chart === 'undefined' ? trendTable() : '<div class="chart-box"><canvas id="trend" aria-label="Monthly outflows by bucket with income, last 6 months" role="img"></canvas></div>';
+    h += '</div>';
+    return h;
+  }
+
+  function flowRow(label, value, color, sign, base) {
+    var pct = base > 0 && sign ? ' <span class="muted small">' + Math.round(value / base * 100) + '%</span>' : '';
+    return '<tr><td><span class="key"><i class="dot" style="background:' + color + '"></i>' + esc(label) + '</span></td>' +
+      '<td>' + (sign && value ? sign + ' ' : '') + fmt(value) + pct + '</td></tr>';
+  }
+
+  function renderBudgets(s) {
+    var anyBudget = S.data.categories.some(function (c) { return c.type === 'Expense' && c.monthlyBudget > 0; });
+    var h = '<div class="card"><h2>Budgets<small>' + monthLabel(S.month) + '</small></h2>';
+    EXPENSE_BUCKETS.forEach(function (bucket) {
+      var cats = S.data.categories.filter(function (c) { return c.type === 'Expense' && c.bucket === bucket; });
+      var names = cats.map(function (c) { return c.category; });
+      // Include spend in categories that were since removed.
+      Object.keys(s.byCat).forEach(function (k) {
+        var p = k.split('|');
+        if (p[0] === bucket && names.indexOf(p[1]) < 0) { names.push(p[1]); cats.push({ category: p[1], monthlyBudget: 0 }); }
+      });
+      var spent = bucket === 'Personal' ? s.personal : s.home;
+      var budget = cats.reduce(function (a, c) { return a + (c.monthlyBudget || 0); }, 0);
+      h += '<div class="bucket-title"><span><i class="dot" style="display:inline-block;margin-right:6px;background:' + BUCKET_COLOR[bucket] + '"></i>' + esc(bucket) + '</span>' +
+        '<span class="amt">' + fmt(spent) + (budget ? ' <span class="muted small">/ ' + fmt(budget) + '</span>' : '') + '</span></div>';
+      var rows = cats.map(function (c) {
+        return { name: c.category, budget: c.monthlyBudget || 0, spent: s.byCat[bucket + '|' + c.category] || 0 };
+      }).filter(function (r) { return r.budget > 0 || r.spent > 0; })
+        .sort(function (a, b) { return b.spent - a.spent; });
+      if (!rows.length) h += '<p class="small muted">No spending yet.</p>';
+      rows.forEach(function (r) { h += budgetRow(r); });
+    });
+    if (!anyBudget) h += '<p class="small muted">Tip: set monthly limits in <button class="linklike" data-action="goto-budgets">More → Budgets</button> to see progress bars.</p>';
+    return h + '</div>';
+  }
+
+  function budgetRow(r) {
+    var h = '<div class="budget"><div class="head"><span>' + esc(r.name) + '</span><span class="amt">' + fmt(r.spent) +
+      (r.budget ? ' <span class="muted small">/ ' + fmt(r.budget) + '</span>' : '') + '</span></div>';
+    if (!r.budget) return h + '<div class="status">No budget set</div></div>';
+    var ratio = r.spent / r.budget;
+    var color = ratio > 1 ? 'var(--st-crit)' : ratio >= 0.8 ? 'var(--st-warn)' : 'var(--st-good)';
+    var status = ratio > 1 ? '✕ Over by ' + fmt(r.spent - r.budget)
+      : ratio >= 0.8 ? '! ' + Math.round(ratio * 100) + '% used — ' + fmt(r.budget - r.spent) + ' left'
+        : '✓ ' + fmt(r.budget - r.spent) + ' left';
+    return h + '<div class="track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.round(Math.min(ratio, 1) * 100) + '" aria-label="' + esc(r.name) + ' budget used">' +
+      '<div style="width:' + Math.min(ratio, 1) * 100 + '%;background:' + color + '"></div></div>' +
+      '<div class="status">' + status + '</div></div>';
+  }
+
+  function trendMonths() {
+    var out = [];
+    for (var i = 5; i >= 0; i--) out.push(shiftMonth(S.month, -i));
+    return out;
+  }
+
+  function trendTable() {
+    var months = trendMonths();
+    var sums = months.map(summarize);
+    var cols = [{ label: 'Income', key: 'income' }].concat(SERIES).concat([{ label: 'Left over', key: 'left' }]);
+    return '<div class="table-scroll"><table class="data"><thead><tr><th>Month</th>' +
+      cols.map(function (c) { return '<th>' + esc(c.label) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      sums.map(function (s, i) {
+        return '<tr><td>' + monthLabel(months[i]) + '</td>' + cols.map(function (c) {
+          return '<td>' + (s[c.key] < 0 ? '−' : '') + fmt(Math.abs(s[c.key])) + '</td>';
+        }).join('') + '</tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+
+  function drawTrend() {
+    var canvas = document.getElementById('trend');
+    if (!canvas || typeof Chart === 'undefined') return;
+    var months = trendMonths();
+    var sums = months.map(summarize);
+    var surface = cssVar('--surface');
+    var ink2 = cssVar('--ink-2');
+    var grid = cssVar('--grid');
+    var datasets = SERIES.map(function (x, i) {
+      return {
+        type: 'bar', label: x.label, order: 1, stack: 'out',
+        data: sums.map(function (s) { return s[x.key]; }),
+        backgroundColor: cssVar(x.color),
+        borderColor: surface, borderWidth: { top: 2 }, borderSkipped: 'bottom',
+        borderRadius: i === SERIES.length - 1 ? { topLeft: 4, topRight: 4 } : 0,
+        maxBarThickness: 34
+      };
+    });
+    datasets.push({
+      type: 'line', label: 'Income', order: 0,
+      data: sums.map(function (s) { return s.income; }),
+      borderColor: cssVar('--ink'), backgroundColor: cssVar('--ink'),
+      borderWidth: 2, pointRadius: 4, pointHoverRadius: 6, pointBorderColor: surface, pointBorderWidth: 2, tension: 0
+    });
+    chart = new Chart(canvas, {
+      data: { labels: months.map(function (m) { return MONTHS[Number(m.slice(5)) - 1]; }), datasets: datasets },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { position: 'bottom', labels: { color: ink2, boxWidth: 10, boxHeight: 10, font: { size: 12 } } },
+          tooltip: {
+            callbacks: {
+              title: function (items) { return monthLabel(months[items[0].dataIndex]); },
+              label: function (ctx) { return ' ' + ctx.dataset.label + ': ' + fmt(ctx.parsed.y); },
+              footer: function (items) {
+                var s = sums[items[0].dataIndex];
+                return 'Left over: ' + (s.left < 0 ? '−' : '') + fmt(Math.abs(s.left));
+              }
+            }
+          }
+        },
+        scales: {
+          x: { stacked: true, grid: { display: false }, ticks: { color: ink2 }, border: { color: grid } },
+          y: { stacked: true, beginAtZero: true, grid: { color: grid }, border: { display: false },
+            ticks: { color: ink2, maxTicksLimit: 5, callback: function (v) { return fmtShort(v); } } }
+        }
+      }
+    });
+  }
+
+  // ---- History ------------------------------------------------------------
+  function renderHistory() {
+    var f = S.hist;
+    var months = {};
+    S.data.transactions.forEach(function (t) { months[t.date.slice(0, 7)] = true; });
+    months[S.data.today.slice(0, 7)] = true;
+    var monthList = Object.keys(months).sort().reverse();
+    var q = f.q.trim().toLowerCase();
+
+    var list = S.data.transactions.filter(function (t) {
+      if (f.month && t.date.slice(0, 7) !== f.month) return false;
+      if (f.type && t.type !== f.type) return false;
+      if (f.bucket && t.bucket !== f.bucket) return false;
+      if (q && (t.category + ' ' + shown(t.note) + ' ' + t.bucket).toLowerCase().indexOf(q) < 0) return false;
+      return true;
+    }).sort(function (a, b) {
+      return b.date.localeCompare(a.date) || String(b.createdAt).localeCompare(String(a.createdAt));
+    });
+
+    var h = '<div class="card">' +
+      '<div class="row"><label class="field"><span>Month</span><select id="h-month" data-bind="hist.month" data-rerender>' +
+      '<option value="">All time</option>' + monthList.map(function (m) {
+        return '<option value="' + m + '"' + (m === f.month ? ' selected' : '') + '>' + monthLabel(m) + '</option>';
+      }).join('') + '</select></label>' +
+      '<label class="field"><span>Type</span><select id="h-type" data-bind="hist.type" data-rerender>' +
+      '<option value="">All types</option>' + TYPES.map(function (t) {
+        return '<option value="' + t.key + '"' + (t.key === f.type ? ' selected' : '') + '>' + t.label + '</option>';
+      }).join('') + '</select></label></div>';
+    if (f.type === 'Expense' || !f.type) {
+      h += seg('hist-bucket', [{ key: '', label: 'All' }].concat(EXPENSE_BUCKETS), f.bucket);
+    }
+    h += '<input id="h-q" type="search" placeholder="Search category or note" data-bind="hist.q" data-rerender value="' + esc(f.q) + '">';
+
+    var out = 0, inc = 0;
+    list.forEach(function (t) { if (t.type === 'Income') inc += t.amount; else out += t.amount; });
+    h += '<p class="small muted" style="margin:10px 0 0">' + list.length + ' entr' + (list.length === 1 ? 'y' : 'ies') +
+      ' · Out ' + fmt(out) + ' · In ' + fmt(inc) + '</p></div>';
+
+    if (!list.length) return h + '<div class="empty">No entries match.</div>';
+
+    var byDay = [];
+    list.forEach(function (t) {
+      var last = byDay[byDay.length - 1];
+      if (!last || last.date !== t.date) byDay.push(last = { date: t.date, items: [], out: 0 });
+      last.items.push(t);
+      if (t.type !== 'Income') last.out += t.amount;
+    });
+    var shownDays = byDay.slice(0, 120);
+    h += shownDays.map(function (d) {
+      return '<div class="day-head"><span>' + esc(dayLabel(d.date)) + '</span><span>' + (d.out ? fmt(d.out) : '') + '</span></div>' +
+        '<div class="card" style="padding:4px 14px"><ul class="list">' + d.items.map(txItem).join('') + '</ul></div>';
+    }).join('');
+    if (byDay.length > shownDays.length) h += '<p class="small muted">Showing the latest 120 days — pick a month to see older entries.</p>';
+    return h;
+  }
+
+  // ---- More: recurring + budgets ------------------------------------------
+  function renderMore() {
+    var h = seg('more-tab', [{ key: 'recurring', label: 'Recurring' }, { key: 'budgets', label: 'Budgets & categories' }], S.moreTab);
+    h += S.moreTab === 'recurring' ? renderRecurring() : renderCategories();
+    if (S.data.sheetUrl) h += '<p class="small muted" style="text-align:center">All data lives in your <a href="' + esc(S.data.sheetUrl) + '" target="_blank" rel="noopener">Google Sheet</a>.</p>';
+    return h;
+  }
+
+  function renderRecurring() {
+    if (S.rec) return renderRecForm();
+    var items = S.data.recurring.slice().sort(function (a, b) { return String(a.nextDate).localeCompare(String(b.nextDate)); });
+    var h = '<div class="card"><h2>Recurring entries<button class="btn sm" data-action="new-rec">+ Add</button></h2>' +
+      '<p class="small muted" style="margin-top:0">Rent, EMIs, SIPs and salary get added automatically on their due date.</p>';
+    if (!items.length) return h + '<div class="empty">No recurring entries yet.</div></div>';
+    h += '<ul class="list">' + items.map(function (r) {
+      return '<li class="tap" data-action="edit-rec" data-id="' + esc(r.id) + '">' +
+        '<span class="dot" style="background:' + (BUCKET_COLOR[r.bucket] || 'var(--ink-2)') + '"></span>' +
+        '<div class="grow"><div class="title">' + esc(shown(r.name)) + (r.active ? '' : ' <span class="pill">paused</span>') + '</div>' +
+        '<div class="sub">' + esc(r.frequency + (r.active ? ' · next ' + shortDate(r.nextDate) : '') + ' · ' + r.category) + '</div></div>' +
+        '<div class="amt' + (r.type === 'Income' ? ' in' : '') + '">' + fmt(r.amount) + '</div></li>';
+    }).join('') + '</ul></div>';
+    return h;
+  }
+
+  function renderRecForm() {
+    var r = S.rec;
+    var cats = categoriesFor(r.type, r.bucket);
+    var h = '<div class="card"><h2>' + (r.id ? 'Edit recurring' : 'New recurring') + '</h2>';
+    h += '<label class="field"><span>Name</span><input id="r-name" type="text" maxlength="60" data-bind="rec.name" placeholder="e.g. Rent, Nifty SIP, Car loan EMI" value="' + esc(shown(r.name)) + '"></label>';
+    h += seg('rec-type', TYPES, r.type);
+    if (r.type === 'Expense') h += seg('rec-bucket', EXPENSE_BUCKETS, r.bucket);
+    h += '<div class="row"><label class="field"><span>Amount (₹)</span><input id="r-amount" type="number" inputmode="decimal" step="0.01" min="0" data-bind="rec.amount" value="' + esc(r.amount) + '"></label>' +
+      '<label class="field"><span>Category</span><select id="r-cat" data-bind="rec.category">' +
+      '<option value="">Pick…</option>' + cats.map(function (c) {
+        return '<option' + (c.category === r.category ? ' selected' : '') + '>' + esc(c.category) + '</option>';
+      }).join('') + '</select></label></div>';
+    h += '<div class="row"><label class="field"><span>Repeats</span><select id="r-freq" data-bind="rec.frequency">' +
+      ['Monthly', 'Weekly', 'Yearly'].map(function (x) { return '<option' + (x === r.frequency ? ' selected' : '') + '>' + x + '</option>'; }).join('') +
+      '</select></label>' +
+      '<label class="field"><span>' + (r.id ? 'Starts / started on' : 'First date') + '</span><input id="r-date" type="date" data-bind="rec.date" value="' + esc(r.date) + '"></label></div>';
+    h += '<label class="field"><span>Note</span><input id="r-note" type="text" maxlength="200" data-bind="rec.note" placeholder="optional" value="' + esc(shown(r.note)) + '"></label>';
+    h += '<label style="display:flex;gap:8px;align-items:center;margin:4px 0 12px"><input id="r-active" type="checkbox" data-bind="rec.active"' + (r.active ? ' checked' : '') + '> Active</label>';
+    if (r.date < S.data.today && (!r.id || r.date !== r.origDate)) {
+      h += '<p class="small muted">ℹ The first date is in the past, so entries from then until today will be added too.</p>';
+    } else if (r.id && r.nextDate) {
+      h += '<p class="small muted">Next entry: ' + esc(dayLabel(r.nextDate)) + '</p>';
+    }
+    h += '<div class="actions"><button class="btn ghost" data-action="cancel-rec">Cancel</button><button class="btn" data-action="save-rec">Save</button></div>';
+    if (r.id) h += '<div class="actions"><button class="btn danger" data-action="delete-rec">Delete (keeps past entries)</button></div>';
+    return h + '</div>';
+  }
+
+  var CAT_GROUPS = [
+    { type: 'Expense', bucket: 'Home & Family', title: 'Home & Family', budget: true },
+    { type: 'Expense', bucket: 'Personal', title: 'Personal', budget: true },
+    { type: 'Income', bucket: 'Income', title: 'Income' },
+    { type: 'Investment', bucket: 'Investments', title: 'Investments' },
+    { type: 'EMI', bucket: 'Loans', title: 'Loans (EMIs)' }
+  ];
+
+  function renderCategories() {
+    if (!S.catDraft) S.catDraft = S.data.categories.map(function (c) { return Object.assign({}, c); });
+    var h = '';
+    CAT_GROUPS.forEach(function (g, gi) {
+      var rows = [];
+      S.catDraft.forEach(function (c, i) { if (c.type === g.type && c.bucket === g.bucket) rows.push({ c: c, i: i }); });
+      var total = rows.reduce(function (a, r) { return a + (Number(r.c.monthlyBudget) || 0); }, 0);
+      h += '<div class="card"><h2><span><i class="dot" style="display:inline-block;margin-right:6px;background:' + BUCKET_COLOR[g.bucket] + '"></i>' + esc(g.title) + '</span>' +
+        (g.budget ? '<small>' + (total ? 'Budget ' + fmt(total) + '/month' : 'Monthly budget (₹)') + '</small>' : '') + '</h2>';
+      h += rows.map(function (r) {
+        return '<div class="cat-row"><span class="name">' + esc(r.c.category) + '</span>' +
+          (g.budget ? '<input id="cb-' + r.i + '" type="number" inputmode="numeric" min="0" step="100" placeholder="no limit" data-cat-budget="' + r.i + '" value="' + esc(r.c.monthlyBudget || '') + '" aria-label="Monthly budget for ' + esc(r.c.category) + '">' : '') +
+          '<button class="icon-btn" data-action="del-cat" data-value="' + r.i + '" aria-label="Remove ' + esc(r.c.category) + '"' + (rows.length <= 1 ? ' disabled' : '') + '>✕</button></div>';
+      }).join('');
+      h += '<div class="row" style="margin-top:8px"><input id="cn-' + gi + '" type="text" maxlength="40" placeholder="New category"><button class="btn sm ghost" style="flex:none" data-action="add-cat" data-value="' + gi + '">Add</button></div>';
+      h += '</div>';
+    });
+    h += '<div style="position:sticky;bottom:calc(72px + env(safe-area-inset-bottom));padding:4px 0">' +
+      '<button class="btn block" data-action="save-cats"' + (S.catDirty ? '' : ' disabled') + '>' + (S.catDirty ? 'Save changes' : 'All changes saved') + '</button></div>' +
+      '<p class="small muted">Removing a category doesn’t change past entries.</p>';
+    return h;
+  }
+
+  // -------------------------------------------------------------------------
+  // Actions
+  // -------------------------------------------------------------------------
+  function setPath(path, value) {
+    var p = path.split('.');
+    S[p[0]][p[1]] = value;
+  }
+
+  function go(tab) {
+    if (S.tab === 'more' && S.catDirty && tab !== 'more' && !confirm('Discard unsaved category changes?')) return;
+    if (tab !== 'more') { S.catDraft = null; S.catDirty = false; }
+    if (S.tab === 'add' && tab !== 'add' && S.form.id) { S.form = newForm(S.form); S.returnTab = null; }
+    S.tab = tab;
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  function saveTx() {
+    var f = S.form;
+    var amount = Number(f.amount);
+    if (!(amount > 0)) { toast('Enter an amount', true); document.getElementById('f-amount').focus(); return; }
+    if (!f.category) { toast('Pick a category', true); return; }
+    if (!f.date) { toast('Pick a date', true); return; }
+    var payload = { id: f.id, type: f.type, bucket: bucketFor(f.type, f.bucket), amount: amount, category: f.category, date: f.date, note: f.note };
+    var editing = !!f.id;
+    call(editing ? 'updateTransaction' : 'addTransaction', [payload],
+      (editing ? 'Updated ' : 'Added ') + fmt(amount) + ' · ' + f.category).then(function () {
+      if (editing) {
+        S.form = newForm(f);
+        S.tab = S.returnTab || 'history';
+        S.returnTab = null;
+      } else {
+        S.form = newForm(f);
+        S.form.date = f.date;
+      }
+      render();
+    }, function () {});
+  }
+
+  function startEditTx(id) {
+    var t = S.data.transactions.filter(function (x) { return x.id === id; })[0];
+    if (!t) return;
+    S.returnTab = S.tab === 'add' ? 'add' : S.tab;
+    S.form = { id: t.id, type: t.type, bucket: t.type === 'Expense' ? t.bucket : 'Home & Family', amount: String(t.amount), category: t.category, date: t.date, note: shown(t.note) };
+    S.tab = 'add';
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  function startRec(r) {
+    S.rec = r ? {
+      id: r.id, name: shown(r.name), type: r.type, bucket: r.type === 'Expense' ? r.bucket : 'Home & Family',
+      amount: String(r.amount), category: r.category, frequency: r.frequency, date: r.startDate, origDate: r.startDate,
+      nextDate: r.nextDate, note: shown(r.note), active: r.active
+    } : { id: null, name: '', type: 'Expense', bucket: 'Home & Family', amount: '', category: '', frequency: 'Monthly', date: S.data.today, note: '', active: true };
+    render();
+  }
+
+  function saveRec() {
+    var r = S.rec;
+    if (!(Number(r.amount) > 0)) { toast('Enter an amount', true); return; }
+    if (!r.category) { toast('Pick a category', true); return; }
+    if (!r.date) { toast('Pick the first date', true); return; }
+    var payload = { id: r.id, name: r.name, type: r.type, bucket: bucketFor(r.type, r.bucket), amount: Number(r.amount),
+      category: r.category, frequency: r.frequency, date: r.date, note: r.note, active: r.active };
+    call('saveRecurring', [payload], 'Recurring entry saved').then(function () { S.rec = null; render(); }, function () {});
+  }
+
+  app.addEventListener('click', function (e) {
+    var el = e.target.closest('[data-action]');
+    if (!el || S.busy || el.disabled) return;
+    var v = el.getAttribute('data-value');
+    switch (el.getAttribute('data-action')) {
+      case 'set-type':
+        if (S.form.type !== v) { S.form.type = v; S.form.category = ''; }
+        render(); break;
+      case 'set-bucket':
+        if (S.form.bucket !== v) { S.form.bucket = v; S.form.category = ''; }
+        render(); break;
+      case 'set-cat': S.form.category = v; render(); break;
+      case 'save-tx': saveTx(); break;
+      case 'cancel-edit':
+        S.form = newForm(S.form);
+        S.tab = S.returnTab || 'add'; S.returnTab = null; render(); break;
+      case 'delete-tx':
+        if (!confirm('Delete this entry?')) return;
+        call('deleteTransaction', [S.form.id], 'Entry deleted').then(function () {
+          S.form = newForm(S.form);
+          S.tab = S.returnTab || 'history'; S.returnTab = null; render();
+        }, function () {});
+        break;
+      case 'edit-tx': startEditTx(el.getAttribute('data-id')); break;
+      case 'month': S.month = shiftMonth(S.month, Number(v)); render(); break;
+      case 'toggle-table': S.showTable = !S.showTable; render(); break;
+      case 'goto-budgets': S.moreTab = 'budgets'; go('more'); break;
+      case 'hist-bucket': S.hist.bucket = v; render(); break;
+      case 'more-tab':
+        if (S.moreTab === 'budgets' && S.catDirty && v !== 'budgets' && !confirm('Discard unsaved category changes?')) return;
+        if (v !== 'budgets') { S.catDraft = null; S.catDirty = false; }
+        S.moreTab = v; S.rec = null; render(); break;
+      case 'new-rec': startRec(null); break;
+      case 'edit-rec':
+        startRec(S.data.recurring.filter(function (r) { return r.id === el.getAttribute('data-id'); })[0]); break;
+      case 'rec-type': if (S.rec.type !== v) { S.rec.type = v; S.rec.category = ''; } render(); break;
+      case 'rec-bucket': if (S.rec.bucket !== v) { S.rec.bucket = v; S.rec.category = ''; } render(); break;
+      case 'cancel-rec': S.rec = null; render(); break;
+      case 'save-rec': saveRec(); break;
+      case 'delete-rec':
+        if (!confirm('Delete this recurring entry? Entries already added stay in your history.')) return;
+        call('deleteRecurring', [S.rec.id], 'Recurring entry deleted').then(function () { S.rec = null; render(); }, function () {});
+        break;
+      case 'del-cat': S.catDraft.splice(Number(v), 1); S.catDirty = true; render(); break;
+      case 'add-cat': {
+        var g = CAT_GROUPS[Number(v)];
+        var input = document.getElementById('cn-' + v);
+        var name = input.value.trim();
+        if (!name) { input.focus(); return; }
+        var dup = S.catDraft.some(function (c) { return c.type === g.type && c.bucket === g.bucket && c.category.toLowerCase() === name.toLowerCase(); });
+        if (dup) { toast('That category already exists', true); return; }
+        S.catDraft.push({ type: g.type, bucket: g.bucket, category: name, monthlyBudget: 0 });
+        S.catDirty = true; render(); break;
+      }
+      case 'save-cats':
+        call('saveCategories', [S.catDraft], 'Categories & budgets saved').then(function () {
+          S.catDraft = null; S.catDirty = false; render();
+        }, function () {});
+        break;
+    }
+  });
+
+  function onField(e) {
+    var el = e.target;
+    var bind = el.getAttribute('data-bind');
+    if (bind) {
+      setPath(bind, el.type === 'checkbox' ? el.checked : el.value);
+      if (el.hasAttribute('data-rerender')) render();
+      if (bind === 'rec.date') render();
+      return;
+    }
+    var ci = el.getAttribute('data-cat-budget');
+    if (ci != null) {
+      S.catDraft[Number(ci)].monthlyBudget = Number(el.value) || 0;
+      if (!S.catDirty) { S.catDirty = true; render(); }
+    }
+  }
+  app.addEventListener('input', function (e) { if (e.target.type !== 'checkbox' && e.target.tagName !== 'SELECT' && e.target.type !== 'date') onField(e); });
+  app.addEventListener('change', function (e) {
+    var t = e.target;
+    if (t.type === 'checkbox' || t.tagName === 'SELECT' || t.type === 'date') onField(e);
+    else if (t.getAttribute('data-cat-budget') != null) render(); // refresh totals after editing a budget
+  });
+  app.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter') return;
+    if (S.tab === 'add' && (e.target.id === 'f-amount' || e.target.id === 'f-note')) { e.preventDefault(); saveTx(); }
+    if (/^cn-/.test(e.target.id)) { e.preventDefault(); document.querySelector('[data-action="add-cat"][data-value="' + e.target.id.slice(3) + '"]').click(); }
+  });
+
+  document.querySelector('.tabbar').addEventListener('click', function (e) {
+    var b = e.target.closest('button[data-tab]');
+    if (b && !S.busy) go(b.getAttribute('data-tab'));
+  });
+
+  window.addEventListener('beforeunload', function (e) {
+    if (S.catDirty) { e.preventDefault(); e.returnValue = ''; }
+  });
+
+  // -------------------------------------------------------------------------
+  // Boot
+  // -------------------------------------------------------------------------
+  function boot() {
+    api('getAppData').then(function (data) {
+      S.data = data;
+      S.month = data.today.slice(0, 7);
+      S.hist.month = S.month;
+      S.form = newForm();
+      var link = document.getElementById('sheet-link');
+      if (data.sheetUrl) { link.href = data.sheetUrl; link.hidden = false; }
+      render();
+    }, function (err) {
+      app.innerHTML = '<div class="empty"><p>Couldn’t load your data.</p><p class="small">' + esc((err && err.message) || err) +
+        '</p><button class="btn" onclick="location.reload()">Try again</button></div>';
+    });
+  }
+  boot();
+})();
+</script>
