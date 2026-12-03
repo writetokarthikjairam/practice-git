@@ -1,0 +1,9 @@
+{
+  "name": "money-tracker",
+  "private": true,
+  "description": "Personal finance tracker - Google Apps Script web app backed by Google Sheets",
+  "scripts": {
+    "test": "node dev/test.js",
+    "preview": "node dev/build-preview.js"
+  }
+}
